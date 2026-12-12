@@ -52,7 +52,7 @@ echo "NOTE: Deploying Active Directory..."
 cd 01-directory || { echo "ERROR: Directory 01-directory not found"; exit 1; }
 
 terraform init
-terraform apply -auto-approve  
+terraform apply -auto-approve || { echo "ERROR: Active Directory deployment failed. Exiting."; exit 1; }
 
 cd .. || exit
 
@@ -63,26 +63,26 @@ echo "NOTE: Deploying Workspace..."
 cd 02-workspace || { echo "ERROR: Directory 02-workspace not found"; exit 1; }
 
 terraform init
-terraform apply -auto-approve  
+terraform apply -auto-approve || { echo "ERROR: Workspace deployment failed. Exiting."; exit 1; }
 
 cd .. || exit
 
 # --------------------------------------------------------------------------------------------------
 # Phase 3: Wait for SSM Agent Activation
 # --------------------------------------------------------------------------------------------------
-./ssm-wait.sh
+./ssm-wait.sh || { echo "ERROR: SSM agent never came Online. Exiting."; exit 1; }
 
 # --------------------------------------------------------------------------------------------------
 # Phase 4: Run Post-Provisioning Installs
 # --------------------------------------------------------------------------------------------------
 cd 03-ssm || { echo "ERROR: Directory 03-ssm not found"; exit 1; }
-./ssm-build.sh
+./ssm-build.sh || { echo "ERROR: Post-provisioning installs failed. Exiting."; exit 1; }
 cd ..
 
 # --------------------------------------------------------------------------------------------------
 # Phase 5: Capture Image & Create Bundle
 # --------------------------------------------------------------------------------------------------
-./build_bundle.sh
+./build_bundle.sh || { echo "ERROR: Image and bundle creation failed. Exiting."; exit 1; }
 
 # --------------------------------------------------------------------------------------------------
 # Phase 6: Run Final Validation

@@ -38,7 +38,9 @@ resource "aws_instance" "mini_ad_dc_instance" {
 
   iam_instance_profile = aws_iam_instance_profile.ec2_ssm_profile.name
 
-  user_data = templatefile("./scripts/mini-ad.sh.template", {
+  # Gzipped: the rendered script is over EC2's 16 KB user data limit, and
+  # cloud-init decompresses gzip user data on its own.
+  user_data_base64 = base64gzip(templatefile("./scripts/mini-ad.sh.template", {
     HOSTNAME_DC        = "ad1"
     DNS_ZONE           = var.dns_zone
     REALM              = var.realm
@@ -48,15 +50,19 @@ resource "aws_instance" "mini_ad_dc_instance" {
     USERS_JSON         = local.users_json
     ACTIVATION_CODE    = aws_ssm_activation.hybrid_activation.activation_code
     ACTIVATION_ID      = aws_ssm_activation.hybrid_activation.id
-  })
+    SENTINEL_PARAM     = local.sentinel_param
+  }))
 
   tags = {
     Name = "mini-ad-dc-${lower(var.netbios)}"
   }
 
-  # Ensure NAT + route association exist before bootstrapping (for package repos, etc.)
+  # Ensure the NAT path exists before bootstrapping (for package repos, etc.),
+  # and the sentinel parameter the DC reports to.
   depends_on = [
+    aws_ssm_parameter.sentinel,
     aws_nat_gateway.ad_nat,
+    aws_route.private_default,
     aws_route_table_association.rt_assoc_ad_private
   ]
 }
@@ -76,22 +82,13 @@ resource "aws_vpc_dhcp_options" "mini_ad_dns" {
 }
 
 # ==================================================================================================
-# Delay to allow the DC to finish provisioning (Samba/DNS up) before associating DHCP options
-# Adjust duration to your bootstrap time; 180s is a conservative lab default
-# ==================================================================================================
-resource "time_sleep" "wait_for_mini_ad" {
-  depends_on      = [aws_instance.mini_ad_dc_instance]
-  create_duration = "180s"
-}
-
-# ==================================================================================================
-# Associate the custom DHCP options with the VPC once the DC is up
+# Associate the custom DHCP options with the VPC once the DC reports ready
 # This causes new DHCP leases to prefer the DC for DNS resolution within the VPC
 # ==================================================================================================
 resource "aws_vpc_dhcp_options_association" "mini_ad_dns_assoc" {
   vpc_id          = aws_vpc.ad-vpc.id
   dhcp_options_id = aws_vpc_dhcp_options.mini_ad_dns.id
-  depends_on      = [time_sleep.wait_for_mini_ad]
+  depends_on      = [terraform_data.wait_for_sentinel] # DC reported ready (sentinel.tf)
 }
 
 

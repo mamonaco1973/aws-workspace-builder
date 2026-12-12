@@ -1,5 +1,70 @@
 #!/bin/bash
 #--------------------------------------------------------------------
+# Sentinel: report bootstrap status to an SSM parameter
+#--------------------------------------------------------------------
+# Terraform polls the parameter to know when the DC is done (sentinel.tf).
+# Every value carries this instance's ID so a replaced DC can never satisfy
+# the wait with its predecessor's status:
+#   progress:<id>:<stage>   bootstrap milestone
+#   failed:<id>:<detail>    bootstrap aborted (first failure wins)
+#   ready:<id>              Samba answering after the final reboot
+SENTINEL_PARAM="${SENTINEL_PARAM}"
+
+IMDS_TOKEN="$(curl -fsS -X PUT http://169.254.169.254/latest/api/token \
+  -H 'X-aws-ec2-metadata-token-ttl-seconds: 21600' || true)"
+imds() {
+  curl -fsS -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
+    "http://169.254.169.254/latest/meta-data/$1"
+}
+INSTANCE_ID="$(imds instance-id || echo unknown)"
+SENTINEL_REGION="$(imds placement/region || echo us-east-1)"
+
+# Best effort: needs the AWS CLI, which comes from the Snap Store right after
+# the network check (no apt involved), so later failures are all reported.
+sentinel() {
+  command -v aws >/dev/null 2>&1 || return 0
+  aws ssm put-parameter --region "$SENTINEL_REGION" --name "$SENTINEL_PARAM" \
+    --overwrite --value "$1" >/dev/null 2>&1 || true
+}
+
+sentinel_fail() {
+  echo "ERROR: $1"
+  sentinel "failed:$INSTANCE_ID:$(printf '%s' "$1" | head -c 300)"
+  exit 1
+}
+
+echo "user-data start: $(date -Is)"
+
+#--------------------------------------------------------------------
+# Wait for internet access
+#--------------------------------------------------------------------
+# The private subnet reaches the internet through the NAT gateway. Never
+# install anything until that path works.
+network_ready=false
+for i in {1..60}; do
+  if curl -fsS --max-time 5 https://awscli.amazonaws.com/ >/dev/null 2>&1; then
+    echo "network ready after $((i*5))s"
+    network_ready=true
+    break
+  fi
+  sleep 5
+done
+[ "$network_ready" = true ] || sentinel_fail "no network after 300s"
+
+#--------------------------------------------------------------------
+# AWS CLI for the sentinel, from the Snap Store so it doesn't depend
+# on apt: an apt failure below is then reported instead of leaving
+# Terraform waiting. The full CLI v2 is still installed further down.
+#--------------------------------------------------------------------
+snap wait system seed.loaded
+for i in {1..10}; do
+  snap install aws-cli --classic && break
+  echo "snap install aws-cli failed (attempt $i), retrying in 15s"
+  sleep 15
+done
+sentinel "progress:$INSTANCE_ID:network-ready"
+
+#--------------------------------------------------------------------
 # Ensure SSM Agent is installed and running for remote management
 #--------------------------------------------------------------------
 snap install amazon-ssm-agent --classic
@@ -29,8 +94,25 @@ chmod 600 /root/seed_users.json
 #--------------------------------------------------------------------
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update >> /root/userdata.log 2>&1
-apt-get install -y samba krb5-user winbind smbclient dnsutils acl attr chrony unzip ldb-tools >> /root/userdata.log 2>&1
+
+# apt-get update exits 0 even when every mirror fails ("W: Failed to fetch"),
+# and the install then dies on missing packages. Retry until the lists
+# actually download; the NAT path can be flaky for the first minutes.
+apt_ok=false
+for i in {1..10}; do
+  if apt-get update > /tmp/apt-update.log 2>&1 && \
+     ! grep -qE '^(W: Failed to fetch|E: |Err:)' /tmp/apt-update.log; then
+    apt_ok=true
+    break
+  fi
+  cat /tmp/apt-update.log >> /root/userdata.log
+  echo "apt-get update incomplete (attempt $i), retrying in 15s"
+  sleep 15
+done
+[ "$apt_ok" = true ] || sentinel_fail "apt-get update could not reach the Ubuntu mirrors"
+
+apt-get install -y samba krb5-user winbind smbclient dnsutils acl attr chrony unzip ldb-tools jq uuid-runtime >> /root/userdata.log 2>&1
+command -v samba-tool >/dev/null 2>&1 || sentinel_fail "apt-get install failed (no samba-tool), see /root/userdata.log"
 
 #--------------------------------------------------------------------
 # Install AWS CLI
@@ -40,6 +122,7 @@ curl -s "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscl
 unzip -q /tmp/awscliv2.zip -d /tmp
 sudo /tmp/aws/install --update >> /root/userdata.log 2>&1
 rm -rf /tmp/aws /tmp/awscliv2.zip
+sentinel "progress:$INSTANCE_ID:packages-installed"
 
 #--------------------------------------------------------------------
 # Prepare secrets file with restrictive permissions
@@ -117,6 +200,8 @@ if [ ! -f /var/lib/samba/private/sam.ldb ]; then
   systemctl enable samba-ad-dc
   systemctl restart samba-ad-dc
 fi
+[ -f /var/lib/samba/private/sam.ldb ] || sentinel_fail "samba-tool domain provision failed"
+sentinel "progress:$INSTANCE_ID:domain-provisioned"
 
 #--------------------------------------------------------------------
 # Disable systemd-resolved to manage DNS manually
@@ -267,6 +352,8 @@ EOF
     done
 done
 
+sentinel "progress:$INSTANCE_ID:users-seeded"
+
 #----------------------------------------------------------------------------------
 # Create GPO for Workspaces bootstrapping
 #----------------------------------------------------------------------------------
@@ -354,7 +441,7 @@ chmod 644 "$POLICY_PATH/Machine/Scripts/Startup/ssm-bootstrap.ps1"
 # ---------------------------------------------------------------------------------
 echo "NOTE: Waiting for GPO $UUID_BRACED to show up in LDAP..."  >> /root/gpo_assign.log 2>&1
 for i in {1..30}; do
-    if samba-tool gpo show "$UUID_BRACED" >/dev/null 2>&1; then
+    if samba-tool gpo show "$UUID_BRACED" -H /var/lib/samba/private/sam.ldb >/dev/null 2>&1; then
         echo "NOTE: Confirmed: GPO $UUID_BRACED exists." >> /root/gpo_assign.log 2>&1
         break
     fi
@@ -365,8 +452,23 @@ done
 # ---------------------------------------------------------------------------------
 # Step 7. Link the GPO to the domain root
 # ---------------------------------------------------------------------------------
+# Write the link straight into the local database (-H), like the ldbadd above.
+# Without -H, samba-tool finds the DC through DNS, which can fail this soon
+# after Samba starts ("Could not find a DC for domain").
+gpo_linked() {
+  # LDIF wraps long values onto continuation lines; unwrap before matching.
+  ldbsearch -H /var/lib/samba/private/sam.ldb -b "$BUILD_OU" -s base gPLink \
+    | sed ':a;N;$!ba;s/\n //g' | grep -qi "$UUID"
+}
+
 echo "NOTE: Setting $UUID_BRACED on $BUILD_OU" >> /root/gpo_assign.log 2>&1
-echo -e "$ADMINISTRATOR_PASS" | samba-tool gpo setlink "$BUILD_OU" "$UUID_BRACED" -U Administrator >> /root/gpo_assign.log 2>&1
+for i in {1..10}; do
+  samba-tool gpo setlink "$BUILD_OU" "$UUID_BRACED" \
+    -H /var/lib/samba/private/sam.ldb >> /root/gpo_assign.log 2>&1
+  gpo_linked && break
+  echo "WARNING: GPO link not set yet, retrying... ($i)" >> /root/gpo_assign.log 2>&1
+  sleep 10
+done
 samba-tool ntacl sysvolreset
 
 {
@@ -379,7 +481,78 @@ echo "Linked to   : $BUILD_OU"
 echo "====================================================================="
 } >> "$SECRETS_FILE"
 
+# Without the link the WorkSpace never registers with SSM, and apply.sh would
+# wait an hour for it; fail here instead.
+gpo_linked || sentinel_fail "SSM bootstrap GPO is not linked to $BUILD_OU"
+sentinel "progress:$INSTANCE_ID:gpo-linked"
+
+#--------------------------------------------------------------------
+# Sentinel: report "ready" after the final reboot
+#--------------------------------------------------------------------
+# This script ends in a reboot, so it cannot truthfully report ready itself.
+# A one-shot unit runs on the next boot, waits until Samba answers DNS and
+# LDAP, reports, and disables itself.
+cat > /etc/mini-ad-ready.env <<EOF
+PARAM=$SENTINEL_PARAM
+REGION=$SENTINEL_REGION
+INSTANCE_ID=$INSTANCE_ID
+DNS_ZONE=$DNS_ZONE
+EOF
+
+cat > /usr/local/sbin/mini-ad-ready.sh <<'EOF'
+#!/bin/bash
+set -uo pipefail
+. /etc/mini-ad-ready.env
+export PATH="/usr/local/bin:/snap/bin:$PATH"
+
+report() {
+  for attempt in 1 2 3; do
+    aws ssm put-parameter --region "$REGION" --name "$PARAM" \
+      --overwrite --value "$1" >/dev/null && return 0
+    sleep 5
+  done
+  return 1
+}
+
+for i in $(seq 1 60); do
+  if dig @127.0.0.1 +short SRV "_ldap._tcp.$DNS_ZONE" | grep -q . \
+     && (exec 3<>/dev/tcp/127.0.0.1/389) 2>/dev/null \
+     && samba-tool user show Admin >/dev/null 2>&1; then
+    echo "mini-ad-ready: samba answering after $((i * 5))s"
+    report "ready:$INSTANCE_ID"
+    systemctl disable mini-ad-ready.service
+    exit 0
+  fi
+  sleep 5
+done
+
+echo "mini-ad-ready: samba not answering 5 minutes after reboot"
+report "failed:$INSTANCE_ID:samba not answering DNS/LDAP 5 minutes after reboot"
+systemctl disable mini-ad-ready.service
+exit 1
+EOF
+chmod 0755 /usr/local/sbin/mini-ad-ready.sh
+
+cat > /etc/systemd/system/mini-ad-ready.service <<'EOF'
+[Unit]
+Description=Mini-AD readiness report (one-shot, post-bootstrap)
+After=samba-ad-dc.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mini-ad-ready.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable mini-ad-ready.service
+sentinel "progress:$INSTANCE_ID:rebooting"
+
 #--------------------------------------------------------------------
 # Reboot to ensure all changes are applied cleanly
 #--------------------------------------------------------------------
+echo "user-data complete: $(date -Is)"
 reboot

@@ -8,8 +8,8 @@ silently dropped. The README pairs them with <picture>, which GitHub honours.
 A README diagram is studied, not narrated, so it is COMPLETE rather than
 minimal: the build scripts, Systems Manager and the hybrid activation, the
 build WorkSpace, the image and bundle it produces, the AD Connector, the
-mini-AD DC with its bootstrap GPO, the secret store and the NAT gateway are
-all on it.
+mini-AD DC with its bootstrap GPO, the sentinel parameter Terraform polls
+while the DC boots, the secret store and the NAT gateway are all on it.
 Run:  python3 make_diagram.py
 """
 
@@ -115,7 +115,7 @@ NODES.update({
     "ssm":      (COL[0], ROW[1], "navy", "route", "Systems Manager",
                  "hybrid activation, Run Command"),
     "ws":       (COL[1], ROW[1], "amber", "monitor", "WBuilder WorkSpace",
-                 "Windows, STANDARD, ALWAYS_ON"),
+                 "Server 2025, STANDARD, AUTO_STOP"),
     "art":      (COL[2], ROW[1], "store", "layers", "Image + bundle",
                  "wbuilder-image / -bundle-<timestamp>"),
     "secrets":  (COL[0], ROW[2], "store", "key", "Secrets Manager",
@@ -126,10 +126,14 @@ NODES.update({
                  "Samba, wbuilder.workspaces.com"),
     "nat":      (COL[2], ROW[3], "navy", "network", "NAT Gateway",
                  "outbound for ad-subnet"),
+    "param":    (COL[0], ROW[3], "store", "file", "Parameter Store",
+                 "/mini-ad/WBUILDER/<vpc>/status"),
 })
 
 ap, ssm, ws, art = _r("apply"), _r("ssm"), _r("ws"), _r("art")
 sec, conn, dc, nat = _r("secrets"), _r("conn"), _r("dc"), _r("nat")
+par = _r("param")
+POLL_X = MARGIN / 2                        # the sentinel poll runs down the left margin
 
 # id: (path, colour key, label, label_x, label_y, anchor[, "dashed"])
 EDGES = {
@@ -151,12 +155,20 @@ EDGES = {
                  "Admin password", gutter_x(0), conn[5] - 12, "middle"),
     "e_nat":    (f"M{dc[4]},{dc[3]} V{nat[1] - 5}", "navy",
                  "outbound", dc[4] + 14, gutter_y(2) + 6, "start"),
+    # Sentinel: the DC reports its bootstrap stages, Terraform waits on "ready"
+    "e_stat":   (f"M{dc[0]},{dc[5] + 30} H{gutter_x(1)} V{gutter_y(2)} H{par[4]} V{par[1] - 5}",
+                 "store", "bootstrap status", (gutter_x(1) + par[4]) / 2, gutter_y(2) - 10,
+                 "middle"),
+    "e_poll":   (f"M{ap[0]},{ap[1] + 25} H{POLL_X} V{par[5]} H{par[0] - 5}", "line",
+                 "poll sentinel (Terraform)", (POLL_X + ap[0]) / 2, ap[1] + 13, "middle",
+                 "dashed"),
 }
 
 ALT = ("apply.sh builds a Samba mini-AD domain controller for wbuilder.workspaces.com "
-       "in a private subnet behind a NAT gateway, an AD Connector that points at it, and "
+       "in a private subnet behind a NAT gateway, and waits until the DC reports ready "
+       "through a sentinel parameter in Parameter Store; it then builds an AD Connector that points at it, and "
        "a WorkSpaces directory whose new WorkSpaces land in the Build_Workspaces OU. The "
-       "Admin user's WBuilder WorkSpace joins the domain through the connector; a startup "
+       "Admin user's WBuilder WorkSpace (Server 2025, AUTO_STOP) joins the domain through the connector; a startup "
        "GPO linked to that OU registers its SSM agent with a hybrid activation, so it "
        "appears in Systems Manager as a managed instance. The scripts then send Run "
        "Command documents that install the AD tools, Chrome and Notepad++, reboot the "

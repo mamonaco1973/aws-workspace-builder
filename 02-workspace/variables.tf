@@ -50,9 +50,9 @@ variable "user_base_dn" {
 # --------------------------------------------------------------------------------
 
 variable "workspace_bundle" {
-  description = "Workspace bundle for build (e.g., wsb-93xk71ss4)"
+  description = "Workspace bundle for build (e.g., wsb-82dpmqfgh)"
   type        = string
-  default     = "wsb-93xk71ss4"
+  default     = "wsb-82dpmqfgh"
 }
 
 

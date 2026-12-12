@@ -1,6 +1,6 @@
 {
   "schemaVersion": "2.2",
-  "description": "Install Active Directory and RSAT tools on Windows Server 2022",
+  "description": "Install Active Directory and RSAT tools on Windows Server 2025",
   "mainSteps": [
     {
       "action": "aws:runPowerShellScript",

@@ -97,7 +97,9 @@ resource "aws_workspaces_workspace" "admin_workspace_win" {
     compute_type_name    = "STANDARD"  # Mid-tier compute
     root_volume_size_gib = 80          # Root disk size in GiB
     user_volume_size_gib = 50          # User profile disk size in GiB
-    running_mode         = "ALWAYS_ON" # Save cost by stopping when idle
+    running_mode         = "AUTO_STOP" # Bills hourly; stops after an idle hour
+
+    running_mode_auto_stop_timeout_in_minutes = 60
   }
 
   tags = {

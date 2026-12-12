@@ -26,6 +26,21 @@ echo "NOTE: Workspace for bundle build is $WORKSPACE_ID"
 # ----------------------------------------------------------------------
 # Step 2. Reboot the WorkSpace after all installs have completed.
 # ----------------------------------------------------------------------
+# The WorkSpace is AUTO_STOP: if it stopped after an idle hour, start it
+# first, since a stopped WorkSpace can't be rebooted.
+WS_STATUS=$(aws workspaces describe-workspaces --workspace-ids "$WORKSPACE_ID" \
+  --query "Workspaces[0].State" --output text)
+if [[ "$WS_STATUS" == "STOPPED" ]]; then
+  echo "NOTE: WorkSpace $WORKSPACE_ID is STOPPED (AUTO_STOP); starting it..."
+  aws workspaces start-workspaces \
+    --start-workspace-requests "[{\"WorkspaceId\":\"$WORKSPACE_ID\"}]" >/dev/null
+  while [[ "$(aws workspaces describe-workspaces --workspace-ids "$WORKSPACE_ID" \
+            --query "Workspaces[0].State" --output text)" != "AVAILABLE" ]]; do
+    echo "NOTE: Waiting for WorkSpace $WORKSPACE_ID to start..."
+    sleep 30
+  done
+fi
+
 echo "NOTE: Rebooting WorkSpace $WORKSPACE_ID ..."
 STATUS=$(aws workspaces reboot-workspaces \
   --reboot-workspace-requests "[{\"WorkspaceId\":\"$WORKSPACE_ID\"}]")
